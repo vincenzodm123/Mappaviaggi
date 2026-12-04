@@ -18,7 +18,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import app.mappaviaggi.analysis.Line
+import app.mappaviaggi.analysis.Drawing
 import app.mappaviaggi.geo.World
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -53,13 +53,13 @@ private val Visited = Color(0xFFCDD0DB)
 private val VisitedBorder = Color(0xFF7C8199)
 private val Rim = Color(0xFF3550FF)
 private val FlightColor = Color(0xFF8E9CFF)
+private val PinColor = Color(0xFFFF5A5F)
 
 @Composable
 fun Globe(
     world: World?,
     visited: Set<String>,
-    lines: List<Line>,
-    dots: FloatArray,
+    drawing: Drawing,
     cam: GlobeCamera,
     modifier: Modifier = Modifier
 ) {
@@ -80,15 +80,14 @@ fun Globe(
             }
         }
     ) {
-        drawGlobe(world, visited, lines, dots, cam.lon.value, cam.lat.value, cam.zoom.value)
+        drawGlobe(world, visited, drawing, cam.lon.value, cam.lat.value, cam.zoom.value)
     }
 }
 
 private fun DrawScope.drawGlobe(
     world: World?,
     visited: Set<String>,
-    lines: List<Line>,
-    dots: FloatArray,
+    drawing: Drawing,
     lonDeg: Float,
     latDeg: Float,
     zoom: Float
@@ -172,7 +171,7 @@ private fun DrawScope.drawGlobe(
     )
 
     // tragitti
-    for (line in lines) {
+    for (line in drawing.lines) {
         val path = Path()
         var pen = false
         val n = line.lon.size
@@ -188,12 +187,15 @@ private fun DrawScope.drawGlobe(
         if (line.flight) {
             drawPath(path, FlightColor.copy(alpha = 0.25f), style = Stroke(6 * d, cap = StrokeCap.Round, join = StrokeJoin.Round))
             drawPath(path, FlightColor, style = Stroke(1.8f * d, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        } else if (line.faint) {
+            drawPath(path, Color.White.copy(alpha = 0.30f), style = Stroke(1f * d, cap = StrokeCap.Round, join = StrokeJoin.Round))
         } else {
-            drawPath(path, Color.White.copy(alpha = 0.75f), style = Stroke(1.6f * d, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            drawPath(path, Color.White.copy(alpha = 0.85f), style = Stroke(1.6f * d, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
     }
 
     // luoghi delle foto
+    val dots = drawing.dots
     if (dots.isNotEmpty()) {
         val list = ArrayList<Offset>(dots.size / 3)
         var k = 0
@@ -201,7 +203,34 @@ private fun DrawScope.drawGlobe(
             if (proj(dots[k], dots[k + 1], dots[k + 2], 0f)) list.add(Offset(xy[0], xy[1]))
             k += 3
         }
-        drawPoints(list, PointMode.Points, Color(0xFFFFD27A), strokeWidth = 4.5f * d, cap = StrokeCap.Round)
+        drawPoints(list, PointMode.Points, Color(0xFFFFD27A).copy(alpha = 0.7f), strokeWidth = 3f * d, cap = StrokeCap.Round)
+    }
+
+    // segnaposto dei luoghi (i più in basso disegnati per ultimi)
+    val pins = drawing.pins
+    if (pins.isNotEmpty()) {
+        val pos = ArrayList<Offset>(pins.size / 3)
+        var k = 0
+        while (k + 2 < pins.size) {
+            if (proj(pins[k], pins[k + 1], pins[k + 2], 0f)) pos.add(Offset(xy[0], xy[1]))
+            k += 3
+        }
+        pos.sortBy { it.y }
+        val s = (0.8f + 0.12f * min(zoom, 5f)) * d
+        val head = 6f * s
+        for (o in pos) {
+            val body = Path().apply {
+                moveTo(o.x, o.y)
+                lineTo(o.x - head * 0.8f, o.y - head * 1.7f)
+                lineTo(o.x + head * 0.8f, o.y - head * 1.7f)
+                close()
+            }
+            val hc = Offset(o.x, o.y - head * 2f)
+            drawCircle(Color.Black.copy(alpha = 0.5f), head + 1.2f * d, hc)
+            drawPath(body, PinColor)
+            drawCircle(PinColor, head, hc)
+            drawCircle(Color.White, head * 0.42f, hc)
+        }
     }
 
     // bordo

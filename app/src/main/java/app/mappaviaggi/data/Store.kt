@@ -23,6 +23,7 @@ class Collector {
     val pts = ArrayList<Pt>()
     val flights = ArrayList<Flight>()
 
+    @Synchronized
     fun pt(t: Long, lat: Double, lon: Double, src: Int) {
         if (lat.isNaN() || lon.isNaN()) return
         if (lat == 0.0 && lon == 0.0) return
@@ -31,6 +32,7 @@ class Collector {
         pts.add(Pt(t, lat, lon, src))
     }
 
+    @Synchronized
     fun flight(t0: Long, t1: Long) {
         if (t1 > t0) flights.add(Flight(t0, t1))
     }

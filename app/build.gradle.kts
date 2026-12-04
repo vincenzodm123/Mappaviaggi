@@ -57,4 +57,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("org.apache.commons:commons-compress:1.27.1")
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
 }

@@ -12,9 +12,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.mappaviaggi.analysis.Analysis
 import app.mappaviaggi.analysis.Analyzer
-import app.mappaviaggi.analysis.Line
+import app.mappaviaggi.analysis.Drawing
 import app.mappaviaggi.analysis.Trip
 import app.mappaviaggi.data.Collector
+import app.mappaviaggi.data.DriveImport
 import app.mappaviaggi.data.Importer
 import app.mappaviaggi.data.Store
 import app.mappaviaggi.geo.World
@@ -35,9 +36,7 @@ class MainVM(app: Application) : AndroidViewModel(app) {
     var year: Int? by mutableStateOf(null)
     var trip: Trip? by mutableStateOf(null)
         private set
-    var tripLines: List<Line> by mutableStateOf(emptyList())
-        private set
-    var tripDots: FloatArray by mutableStateOf(FloatArray(0))
+    var tripDrawing: Drawing by mutableStateOf(Drawing.EMPTY)
         private set
     var busy: String? by mutableStateOf(null)
         private set
@@ -81,13 +80,11 @@ class MainVM(app: Application) : AndroidViewModel(app) {
         trip = t
         val a = analysis
         if (t == null || a == null) {
-            tripLines = emptyList(); tripDots = FloatArray(0); return
+            tripDrawing = Drawing.EMPTY; return
         }
         viewModelScope.launch {
-            val (l, d) = withContext(Dispatchers.Default) { Analyzer.detail(a, t) }
-            if (trip === t) {
-                tripLines = l; tripDots = d
-            }
+            val d = withContext(Dispatchers.Default) { Analyzer.detail(a, t) }
+            if (trip === t) tripDrawing = d
         }
     }
 
@@ -128,6 +125,36 @@ class MainVM(app: Application) : AndroidViewModel(app) {
                 store.add(c)
             }
             messages.tryEmit("Aggiunti $added punti dalle foto del telefono")
+            reanalyze()
+        }
+    }
+
+    /** Google Foto: legge gli zip di Takeout salvati su Drive, solo i .json. */
+    fun importDrive(token: String) {
+        viewModelScope.launch {
+            busy = "Cerco gli zip di Takeout su Drive…"
+            val res = withContext(Dispatchers.IO) {
+                try {
+                    val files = DriveImport.listTakeout(token)
+                    if (files.isEmpty()) return@withContext "Nessuno zip di Takeout trovato su Drive"
+                    val c = Collector()
+                    var failed = 0
+                    files.forEachIndexed { i, f ->
+                        postBusy("Zip ${i + 1} di ${files.size}…")
+                        try {
+                            DriveImport.importFile(f, token, c) { postBusy(it) }
+                        } catch (e: Exception) {
+                            failed++
+                        }
+                    }
+                    postBusy("Salvo…")
+                    val added = store.add(c)
+                    "Da Drive: $added punti da ${files.size - failed} zip" + if (failed > 0) " ($failed non letti)" else ""
+                } catch (e: Exception) {
+                    "Drive: " + (e.message ?: "errore")
+                }
+            }
+            messages.tryEmit(res)
             reanalyze()
         }
     }

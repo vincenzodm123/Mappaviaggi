@@ -33,7 +33,21 @@ class Trip(
 class Leg(val a: Pt, val b: Pt, val km: Double, val flight: Boolean)
 
 /** Linea da disegnare sul globo. h = altezza (solo voli, per l'arco). */
-class Line(val lon: FloatArray, val sinLat: FloatArray, val cosLat: FloatArray, val h: FloatArray?, val flight: Boolean)
+class Line(
+    val lon: FloatArray,
+    val sinLat: FloatArray,
+    val cosLat: FloatArray,
+    val h: FloatArray?,
+    val flight: Boolean,
+    val faint: Boolean = false
+)
+
+/** Cosa disegnare sul globo: linee, segnaposto dei luoghi e puntini delle foto. */
+class Drawing(val lines: List<Line>, val pins: FloatArray, val dots: FloatArray) {
+    companion object {
+        val EMPTY = Drawing(emptyList(), FloatArray(0), FloatArray(0))
+    }
+}
 
 class Period(
     val year: Int?,
@@ -42,8 +56,8 @@ class Period(
     val km: Double,
     val flights: Int,
     val worldPct: Double,
-    val lines: List<Line>,
-    val dots: FloatArray
+    val drawing: Drawing,
+    val places: Int
 )
 
 class Analysis(
@@ -52,6 +66,7 @@ class Analysis(
     val byYear: Map<Int, Period>,
     val legs: List<Leg>,
     val pts: List<Pt>,
+    val flights: List<Flight>,
     val homeIso: String,
     val homeName: String
 ) {
@@ -73,8 +88,8 @@ object Analyzer {
 
     fun run(pts: List<Pt>, flights: List<Flight>, world: World?): Analysis {
         if (pts.isEmpty()) {
-            val empty = Period(null, emptySet(), emptyList(), 0.0, 0, 0.0, emptyList(), FloatArray(0))
-            return Analysis(emptyList(), empty, emptyMap(), emptyList(), pts, "", "")
+            val empty = Period(null, emptySet(), emptyList(), 0.0, 0, 0.0, Drawing.EMPTY, 0)
+            return Analysis(emptyList(), empty, emptyMap(), emptyList(), pts, flights, "", "")
         }
         val zone = ZoneId.systemDefault()
         val n = pts.size
@@ -203,23 +218,103 @@ object Analyzer {
             val ytrips = if (y == null) trips else trips.filter { it.start.year == y }
             val area = countries.sumOf { world?.byA3?.get(it)?.area ?: 0.0 }
             val pct = if (world != null && world.totalArea > 0) area / world.totalArea * 100 else 0.0
-            val dotIdx = (0 until n).filter { (y == null || yearArr[it] == y) && pts[it].src != Src.TIMELINE }
+            val sub = if (y == null) pts else pts.filterIndexed { i, _ -> yearArr[i] == y }
+            val tr = track(sub, flights)
             return Period(
                 y, countries, ytrips, yl.sumOf { it.km }, yl.count { it.flight }, pct,
-                buildLines(yl), buildDots(dotIdx.map { pts[it] })
+                Drawing(tr.first, tr.second, buildDots(sub.filter { it.src != Src.TIMELINE })), tr.second.size / 3
             )
         }
         val all = period(null)
         val byYear = years.associateWith { period(it) }
-        return Analysis(years, all, byYear, legs, pts, homeC?.iso2 ?: "", homeC?.name ?: "")
+        return Analysis(years, all, byYear, legs, pts, flights, homeC?.iso2 ?: "", homeC?.name ?: "")
     }
 
-    /** Linee e punti di un singolo viaggio. */
-    fun detail(a: Analysis, t: Trip): Pair<List<Line>, FloatArray> {
+    /** Disegno di un singolo viaggio: traccia tra le tappe + percorso dettagliato sbiadito. */
+    fun detail(a: Analysis, t: Trip): Drawing {
         val pad = 12 * 3_600_000L
-        val legs = a.legs.filter { it.b.t >= t.t0 - pad && it.a.t <= t.t1 + pad }
-        val pts = a.pts.filter { it.t in t.t0 until t.t1 && it.src != Src.TIMELINE }
-        return buildLines(legs) to buildDots(pts)
+        val legs = a.legs.filter { it.b.t >= t.t0 - pad && it.a.t <= t.t1 + pad && !it.flight }
+        val sub = a.pts.filter { it.t >= t.t0 - pad && it.t < t.t1 + pad }
+        val tr = track(sub, a.flights)
+        val faint = buildLines(legs).map { Line(it.lon, it.sinLat, it.cosLat, it.h, false, faint = true) }
+        return Drawing(faint + tr.first, tr.second, buildDots(sub.filter { it.src != Src.TIMELINE }))
+    }
+
+    /**
+     * Traccia da tappa a tappa: trova i posti dove ti sei fermato (almeno 45 minuti o una foto),
+     * li unisce in luoghi (raggio 25 km) e collega i luoghi in ordine di tempo.
+     * Ritorna le linee e i segnaposto (lon, sinLat, cosLat).
+     */
+    fun track(pts: List<Pt>, flights: List<Flight>): Pair<List<Line>, FloatArray> {
+        class Stop(val lat: Double, val lon: Double, val t0: Long, val t1: Long)
+        val stops = ArrayList<Stop>()
+        var sLat = 0.0
+        var sLon = 0.0
+        var cnt = 0
+        var t0 = 0L
+        var t1 = 0L
+        var photo = false
+        fun close() {
+            if (cnt > 0 && (t1 - t0 >= 45 * 60_000L || photo)) stops.add(Stop(sLat / cnt, sLon / cnt, t0, t1))
+            cnt = 0
+        }
+        for (p in pts) {
+            if (cnt > 0 && dist(sLat / cnt, sLon / cnt, p.lat, p.lon) > 20.0) close()
+            if (cnt == 0) {
+                sLat = 0.0; sLon = 0.0; t0 = p.t; photo = false
+            }
+            sLat += p.lat; sLon += p.lon; cnt++; t1 = p.t
+            if (p.src != Src.TIMELINE) photo = true
+        }
+        close()
+
+        // luoghi (griglia per cercare velocemente quelli vicini)
+        val places = ArrayList<DoubleArray>()
+        val grid = HashMap<Long, MutableList<Int>>()
+        fun cell(a: Long, b: Long) = a * 100_000L + b
+        fun placeOf(lat: Double, lon: Double): Int {
+            val ci = Math.round(lat * 4)
+            val cj = Math.round(lon * 4)
+            for (di in -1L..1L) for (dj in -1L..1L) {
+                grid[cell(ci + di, cj + dj)]?.forEach { k ->
+                    if (dist(lat, lon, places[k][0], places[k][1]) < 25.0) return k
+                }
+            }
+            places.add(doubleArrayOf(lat, lon))
+            val k = places.size - 1
+            grid.getOrPut(cell(ci, cj)) { ArrayList() }.add(k)
+            return k
+        }
+        val ids = stops.map { placeOf(it.lat, it.lon) }
+
+        // collegamenti tra luoghi diversi, senza doppioni
+        val edges = LinkedHashMap<Long, Boolean>()
+        for (i in 1 until stops.size) {
+            val a = ids[i - 1]
+            val b = ids[i]
+            if (a == b) continue
+            val s1 = stops[i - 1]
+            val s2 = stops[i]
+            val d = dist(places[a][0], places[a][1], places[b][0], places[b][1])
+            val h = (s2.t0 - s1.t1) / 3.6e6
+            val fast = d >= 150 && (h <= 0 || d / h >= 220)
+            val fl = d >= 100 && (fast || flights.any { it.t0 < s2.t0 && it.t1 > s1.t1 })
+            val key = minOf(a, b) * 1_000_000L + maxOf(a, b)
+            edges[key] = (edges[key] ?: false) || fl
+        }
+        val lines = edges.map { (key, fl) ->
+            val a = places[(key / 1_000_000L).toInt()]
+            val b = places[(key % 1_000_000L).toInt()]
+            arc(a[0], a[1], b[0], b[1], fl)
+        }
+        val pins = FloatArray(places.size * 3)
+        places.forEachIndexed { k, p ->
+            val la = Math.toRadians(p[0])
+            pins[3 * k] = Math.toRadians(p[1]).toFloat()
+            pins[3 * k + 1] = sin(la).toFloat()
+            pins[3 * k + 2] = cos(la).toFloat()
+        }
+        return lines to pins
     }
 
     private fun buildDots(pts: List<Pt>): FloatArray {
@@ -244,7 +339,7 @@ object Analyzer {
         for (l in legs) {
             if (l.flight) {
                 flush()
-                out.add(flightLine(l))
+                out.add(arc(l.a.lat, l.a.lon, l.b.lat, l.b.lon, true))
                 continue
             }
             val last = cur.lastOrNull()
@@ -269,16 +364,17 @@ object Analyzer {
         return Line(lo, sl, cl, null, false)
     }
 
-    /** Arco di cerchio massimo, sollevato al centro. */
-    private fun flightLine(l: Leg): Line {
-        val steps = 48
-        val la1 = Math.toRadians(l.a.lat); val lo1 = Math.toRadians(l.a.lon)
-        val la2 = Math.toRadians(l.b.lat); val lo2 = Math.toRadians(l.b.lon)
+    /** Arco di cerchio massimo; se è un volo è sollevato al centro. */
+    private fun arc(aLat: Double, aLon: Double, bLat: Double, bLon: Double, flight: Boolean): Line {
+        val km = dist(aLat, aLon, bLat, bLon)
+        val steps = if (km < 50) 2 else 48
+        val la1 = Math.toRadians(aLat); val lo1 = Math.toRadians(aLon)
+        val la2 = Math.toRadians(bLat); val lo2 = Math.toRadians(bLon)
         val x1 = cos(la1) * cos(lo1); val y1 = cos(la1) * sin(lo1); val z1 = sin(la1)
         val x2 = cos(la2) * cos(lo2); val y2 = cos(la2) * sin(lo2); val z2 = sin(la2)
         val dot = (x1 * x2 + y1 * y2 + z1 * z2).coerceIn(-1.0, 1.0)
         val om = Math.acos(dot)
-        val peak = (0.02 + l.km / 40000.0).coerceAtMost(0.12).toFloat()
+        val peak = if (flight) (0.02 + km / 40000.0).coerceAtMost(0.12).toFloat() else 0f
         val lo = FloatArray(steps + 1)
         val sl = FloatArray(steps + 1)
         val cl = FloatArray(steps + 1)
@@ -296,6 +392,6 @@ object Analyzer {
             cl[k] = cos(lat).toFloat()
             h[k] = (peak * sin(PI * f)).toFloat()
         }
-        return Line(lo, sl, cl, h, true)
+        return Line(lo, sl, cl, if (flight) h else null, flight)
     }
 }

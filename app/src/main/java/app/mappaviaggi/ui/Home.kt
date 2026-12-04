@@ -4,7 +4,11 @@ import android.Manifest
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -66,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import app.mappaviaggi.analysis.Drawing
 import app.mappaviaggi.analysis.Period
 import app.mappaviaggi.analysis.Trip
 import app.mappaviaggi.geo.WorldLoader
@@ -113,9 +118,35 @@ fun Home(vm: MainVM = viewModel()) {
         else Toast.makeText(ctx, "Serve il permesso per leggere le foto", Toast.LENGTH_LONG).show()
     }
 
+    val driveAuth = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+        try {
+            val r = Identity.getAuthorizationClient(ctx).getAuthorizationResultFromIntent(res.data)
+            val tok = r.accessToken
+            if (tok != null) vm.importDrive(tok) else Toast.makeText(ctx, "Accesso a Drive non concesso", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "Accesso a Drive non concesso", Toast.LENGTH_LONG).show()
+        }
+    }
+    val startDrive: () -> Unit = {
+        val req = AuthorizationRequest.builder()
+            .setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/drive.readonly")))
+            .build()
+        Identity.getAuthorizationClient(ctx).authorize(req)
+            .addOnSuccessListener { r ->
+                val pi = r.pendingIntent
+                if (r.hasResolution() && pi != null) {
+                    driveAuth.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                } else {
+                    r.accessToken?.let { vm.importDrive(it) }
+                }
+            }
+            .addOnFailureListener {
+                Toast.makeText(ctx, "Drive non configurato: " + (it.message ?: ""), Toast.LENGTH_LONG).show()
+            }
+    }
+
     val selTrip = vm.trip
-    val lines = if (selTrip != null) vm.tripLines else period?.lines ?: emptyList()
-    val dots = if (selTrip != null) vm.tripDots else period?.dots ?: FloatArray(0)
+    val drawing = if (selTrip != null) vm.tripDrawing else period?.drawing ?: Drawing.EMPTY
     val visited = period?.countries ?: emptySet()
 
     BottomSheetScaffold(
@@ -150,7 +181,7 @@ fun Home(vm: MainVM = viewModel()) {
                         drawLayer(layer)
                     }
             ) {
-                Globe(vm.world, visited, lines, dots, cam, Modifier.fillMaxSize())
+                Globe(vm.world, visited, drawing, cam, Modifier.fillMaxSize())
             }
 
             // barra in alto
@@ -239,8 +270,12 @@ fun Home(vm: MainVM = viewModel()) {
                     "Sul telefono: Impostazioni > Posizione > Servizi di localizzazione > Cronologia > Esporta. Poi scegli il file."
                 ) { showImport = false; pickFiles.launch(arrayOf("*/*")) }
                 ImportRow(
-                    "📷", "Google Foto (Takeout)",
-                    "Da takeout.google.com esporta Google Foto, poi scegli gli zip. Leggo solo i dati delle foto, non le immagini."
+                    "☁️", "Google Foto da Drive",
+                    "Takeout di Google Foto con destinazione \"Aggiungi a Drive\". Leggo solo i dati dal cloud, senza scaricare le foto."
+                ) { showImport = false; startDrive() }
+                ImportRow(
+                    "📦", "File o zip dal telefono",
+                    "Export della Cronologia, Spostamenti o zip di Takeout già scaricati."
                 ) { showImport = false; pickFiles.launch(arrayOf("*/*")) }
                 ImportRow(
                     "📱", "Foto sul telefono",

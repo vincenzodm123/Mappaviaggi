@@ -40,11 +40,17 @@ object Importer {
         val head = ByteArray(4)
         val n = cr.openInputStream(uri)?.use { it.read(head) } ?: -1
         val isZip = n >= 2 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
-        val isCsv = n >= 4 && (String(head, 0, 4, Charsets.ISO_8859_1) == "medi" ||
-            (head[0] == 0xEF.toByte() && head[1] == 0xBB.toByte() && head[2] == 0xBF.toByte() && head[3] == 'm'.code.toByte()))
-        if (isCsv) {
+        val firstLine = if (isZip) "" else cr.openInputStream(uri)?.use { s ->
+            val b = ByteArray(300)
+            val k = s.read(b)
+            if (k > 0) String(b, 0, k, Charsets.UTF_8).removePrefix("\uFEFF").substringBefore('\n') else ""
+        } ?: ""
+        if (firstLine.contains("mediaKey") && firstLine.contains("latitude")) {
             progress("Leggo il CSV…")
             cr.openInputStream(uri)?.use { importGptkCsv(it, c) }
+        } else if (firstLine.contains("full_date") && firstLine.contains("mood")) {
+            progress("Leggo Daylio…")
+            cr.openInputStream(uri)?.use { importDaylio(it, c) }
         } else if (isZip) {
             importZip(ctx, uri, c, progress)
         } else {
@@ -314,6 +320,42 @@ object Importer {
             if (kotlin.math.abs(lo) > 360) lo /= 1e7
             c.pt(t, la, lo, Src.PHOTO)
         }
+    }
+
+    /** CSV di Daylio: full_date (aaaa-mm-gg) e mood. */
+    fun importDaylio(input: InputStream, c: Collector) {
+        val br = input.bufferedReader(Charsets.UTF_8)
+        val header = splitCsv(br.readLine()?.removePrefix("\uFEFF") ?: return)
+        val iD = header.indexOf("full_date")
+        val iM = header.indexOf("mood")
+        if (iD < 0 || iM < 0) return
+        while (true) {
+            val line = br.readLine() ?: break
+            val f = splitCsv(line)
+            if (f.size <= maxOf(iD, iM)) continue
+            val d = try {
+                java.time.LocalDate.parse(f[iD].trim()).toEpochDay()
+            } catch (e: Exception) {
+                continue
+            }
+            val m = moodScore(f[iM]) ?: continue
+            c.mood(d, m)
+        }
+    }
+
+    fun moodScore(raw: String): Int? {
+        val m = raw.trim().lowercase()
+        if (m.isEmpty()) return null
+        m.toIntOrNull()?.let { if (it in 1..5) return it }
+        val levels = listOf(
+            1 to listOf("awful", "malissimo", "terribile", "pessimo", "orribile", "horrible"),
+            5 to listOf("rad", "super", "fantastic", "ottimo", "eccellente", "radioso", "great"),
+            4 to listOf("good", "bene", "buono", "felice", "happy"),
+            3 to listOf("meh", "così", "cosi", "normale", "ok", "neutral"),
+            2 to listOf("bad", "male", "triste", "sad")
+        )
+        for ((score, words) in levels) if (words.any { m.contains(it) }) return score
+        return null
     }
 
     private fun splitCsv(line: String): List<String> {

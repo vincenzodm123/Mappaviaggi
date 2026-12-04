@@ -28,6 +28,14 @@ jobs:
           curl -fsSL "$base/ne_110m_admin_0_countries.geojson" -o app/src/main/assets/ne_110m.geojson
           curl -fsSL "$base/ne_50m_admin_0_countries.geojson" -o app/src/main/assets/ne_50m.geojson
 
+      - name: Prepara le regioni
+        continue-on-error: true
+        run: |
+          pip install shapely
+          curl -fsSL "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_admin_1_states_provinces.geojson" -o /tmp/admin1.geojson
+          python3 tools/prep_regions.py /tmp/admin1.geojson app/src/main/assets/regions.json
+          ls -la app/src/main/assets
+
       - name: Compila
         run: |
           chmod +x gradlew

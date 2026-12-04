@@ -9,7 +9,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
+import android.content.Intent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -98,6 +109,7 @@ fun Home(vm: MainVM = viewModel()) {
     val a = vm.analysis
     val period: Period? = vm.period
     var showHomes by remember { mutableStateOf(false) }
+    var showBackup by remember { mutableStateOf(false) }
     var showImport by remember { mutableStateOf(false) }
     var showYears by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
@@ -150,9 +162,31 @@ fun Home(vm: MainVM = viewModel()) {
             }
     }
 
+    val saveBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { u ->
+        if (u != null) vm.exportBackup(u)
+    }
+    val openBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) vm.restoreBackup(u)
+    }
+
     val selTrip = vm.trip
     val drawing = if (selTrip != null) vm.tripDrawing else period?.drawing ?: Drawing.EMPTY
     val visited = period?.countries ?: emptySet()
+    val selCountry = vm.country
+    val style = GlobeStyle(
+        visited, selCountry,
+        selCountry?.let { vm.world?.regions?.render(it) } ?: emptyList(),
+        selCountry?.let { c -> period?.regionDays?.get(c)?.map { it.first.key }?.toSet() } ?: emptySet()
+    )
+    val focusCountry: (String?) -> Unit = { a3 ->
+        vm.selectCountry(a3)
+        val c = a3?.let { vm.world?.byA3?.get(it) }
+        if (c != null) {
+            val span = maxOf(c.bbox[2] - c.bbox[0], c.bbox[3] - c.bbox[1]).coerceAtLeast(1.0)
+            val z = (60.0 / span).coerceIn(1.0, 12.0).toFloat()
+            scope.launch { cam.focus((c.bbox[1] + c.bbox[3]) / 2, (c.bbox[0] + c.bbox[2]) / 2, z) }
+        }
+    }
 
     BottomSheetScaffold(
         scaffoldState = sheet,
@@ -171,6 +205,7 @@ fun Home(vm: MainVM = viewModel()) {
             SheetContent(
                 vm = vm, period = period,
                 onImport = { showImport = true },
+                onCountry = focusCountry,
                 onTrip = { t ->
                     vm.selectTrip(t)
                     scope.launch { cam.focus(t.focusLat, t.focusLon, 3.2f) }
@@ -186,7 +221,19 @@ fun Home(vm: MainVM = viewModel()) {
                         drawLayer(layer)
                     }
             ) {
-                Globe(vm.world, visited, drawing, cam, Modifier.fillMaxSize())
+                Globe(
+                    vm.world, style, drawing, cam,
+                    onTap = { lat, lon, pin ->
+                        if (pin >= 0) {
+                            vm.openPin(pin, drawing)
+                        } else if (lat != null && lon != null) {
+                            val c = vm.world?.find(lat, lon)
+                            if (c == null || c.a3 == vm.country) focusCountry(null)
+                            else if (c.a3 in visited) focusCountry(c.a3)
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
             }
 
             // barra in alto
@@ -301,6 +348,14 @@ fun Home(vm: MainVM = viewModel()) {
                     "Legge la posizione dalle foto salvate sul telefono."
                 ) { showImport = false; askPerms.launch(perms) }
                 ImportRow(
+                    "😊", "Diario Daylio",
+                    "In Daylio: Altro > Esporta voci (CSV). Poi scegli il file: vedi l'umore dei viaggi."
+                ) { showImport = false; pickFiles.launch(arrayOf("*/*")) }
+                ImportRow(
+                    "💾", "Backup",
+                    "Salva tutti i dati in un file, o ripristinali su un altro telefono."
+                ) { showImport = false; showBackup = true }
+                ImportRow(
                     "🏠", "Residenza e domicilio",
                     "Scegli dove abiti: i viaggi partono da lì."
                 ) { showImport = false; showHomes = true }
@@ -320,6 +375,22 @@ fun Home(vm: MainVM = viewModel()) {
         HomesSheet(vm) { showHomes = false }
     }
 
+    if (showBackup) {
+        AlertDialog(
+            onDismissRequest = { showBackup = false },
+            title = { Text("Backup") },
+            text = { Text("Salva i tuoi luoghi in un file (es. su Drive) o ripristina un backup.") },
+            confirmButton = {
+                TextButton(onClick = { showBackup = false; saveBackup.launch("mappaviaggi-backup.zip") }) { Text("Salva") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBackup = false; openBackup.launch(arrayOf("application/zip", "*/*")) }) { Text("Ripristina") }
+            }
+        )
+    }
+
+    vm.pinInfo?.let { info -> PinSheet(info) { vm.closePin() } }
+
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
@@ -332,63 +403,239 @@ fun Home(vm: MainVM = viewModel()) {
 }
 
 @Composable
-private fun SheetContent(vm: MainVM, period: Period?, onImport: () -> Unit, onTrip: (Trip) -> Unit) {
+private fun SheetContent(
+    vm: MainVM,
+    period: Period?,
+    onImport: () -> Unit,
+    onCountry: (String?) -> Unit,
+    onTrip: (Trip) -> Unit
+) {
     @Suppress("UNUSED_VARIABLE")
     val refresh = vm.titles // ricompone quando arrivano i nomi dei luoghi
+    val sel = vm.country
+    val selC = sel?.let { vm.world?.byA3?.get(it) }
+    val allTrips = period?.trips ?: emptyList()
+    val trips = if (sel == null) allTrips else allTrips.filter { sel in it.countries }
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 760.dp).padding(horizontal = 20.dp)) {
-        item {
-            Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 22.dp)) {
-                Stat(pct(period?.worldPct ?: 0.0), "Del mondo", Modifier.weight(1f))
-                Stat((period?.trips?.size ?: 0).toString(), "Viaggi", Modifier.weight(1f))
-                Stat((period?.countries?.size ?: 0).toString(), "Paesi", Modifier.weight(1f))
-            }
-        }
-        val trips = period?.trips ?: emptyList()
-        if (trips.isEmpty()) {
+        if (selC != null) {
             item {
-                Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-                    Text(
-                        if (vm.analysis?.years.isNullOrEmpty()) "Nessun dato ancora" else "Nessun viaggio in questo periodo",
-                        fontSize = 20.sp, fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text("Importa la Cronologia di Maps, Google Foto o le foto del telefono.", color = Grey)
-                    Spacer(Modifier.height(16.dp))
-                    Surface(onClick = onImport, shape = RoundedCornerShape(50), color = Color.White, contentColor = Color.Black) {
-                        Text("Aggiungi dati", Modifier.padding(horizontal = 22.dp, vertical = 12.dp), fontWeight = FontWeight.Medium)
-                    }
+                Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(WorldLoader.flag(selC.iso2), fontSize = 34.sp)
+                    Spacer(Modifier.width(12.dp))
+                    Text(selC.name, fontSize = 26.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    RoundButton(Icons.Filled.Close) { onCountry(null) }
                 }
             }
-        } else if (period?.year != null) {
-            item { Header(periodLabel(period.year, period.month), period.km, period.flights) }
-            item { TripCard(trips, onTrip) }
-        } else {
-            val byYear = trips.groupBy { it.start.year }
-            for ((y, list) in byYear) {
-                item(key = "h$y") { Header(yearLabel(y), list.sumOf { it.km }, list.sumOf { it.flights }) }
-                item(key = "c$y") { TripCard(list, onTrip) }
-            }
-        }
-        val cd = period?.countryDays ?: emptyList()
-        if (cd.isNotEmpty()) {
-            item { Header("Paesi", -1.0, 0) }
+            val regs = period?.regionDays?.get(sel) ?: emptyList()
+            val days = period?.countryDays?.firstOrNull { it.first.a3 == sel }?.second ?: 0
             item {
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(CardBg)) {
-                    cd.forEachIndexed { i, (c, days) ->
-                        if (i > 0) HorizontalDivider(Modifier.padding(start = 92.dp), color = Color(0xFF2A2A2C))
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(48.dp).clip(CircleShape).background(Color(0xFF2C2C2E)), contentAlignment = Alignment.Center) {
-                                Text(WorldLoader.flag(c.iso2), fontSize = 26.sp)
-                            }
-                            Spacer(Modifier.width(16.dp))
-                            Text(c.name, fontSize = 18.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(if (days == 1) "1 giorno" else "$days giorni", color = Grey, fontSize = 15.sp)
+                Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 22.dp)) {
+                    Stat(days.toString(), "Giorni", Modifier.weight(1f))
+                    Stat(trips.size.toString(), "Viaggi", Modifier.weight(1f))
+                    Stat(regs.size.toString(), "Regioni", Modifier.weight(1f))
+                }
+            }
+            if (trips.isNotEmpty()) {
+                item { Header("Viaggi", trips.sumOf { it.km }, trips.sumOf { it.flights }) }
+                item { TripCard(trips, vm.moods, onTrip) }
+            }
+            if (regs.isNotEmpty()) {
+                item { Header("Regioni", -1.0, 0) }
+                item {
+                    ListCard(regs.map { (r, d) -> Triple("📍", r.name, daysText(d)) }) {}
+                }
+            }
+        } else {
+            item {
+                Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 22.dp)) {
+                    Stat(pct(period?.worldPct ?: 0.0), "Del mondo", Modifier.weight(1f))
+                    Stat((period?.trips?.size ?: 0).toString(), "Viaggi", Modifier.weight(1f))
+                    Stat((period?.countries?.size ?: 0).toString(), "Paesi", Modifier.weight(1f))
+                }
+            }
+            if (vm.onThisDay.isNotEmpty() && period?.month == null) {
+                item {
+                    Column(
+                        Modifier.fillMaxWidth().padding(bottom = 18.dp).clip(RoundedCornerShape(28.dp))
+                            .background(Color(0xFF1B2152)).padding(18.dp)
+                    ) {
+                        Text("Un giorno come oggi", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(6.dp))
+                        vm.onThisDay.take(4).forEach { (y, place) ->
+                            Text("$y - eri a $place", color = Color(0xFFC9CEFF), fontSize = 15.sp)
                         }
                     }
                 }
             }
+            if (allTrips.isEmpty()) {
+                item {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+                        Text(
+                            if (vm.analysis?.years.isNullOrEmpty()) "Nessun dato ancora" else "Nessun viaggio in questo periodo",
+                            fontSize = 20.sp, fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text("Importa la Cronologia di Maps, Google Foto o le foto del telefono.", color = Grey)
+                        Spacer(Modifier.height(16.dp))
+                        Surface(onClick = onImport, shape = RoundedCornerShape(50), color = Color.White, contentColor = Color.Black) {
+                            Text("Aggiungi dati", Modifier.padding(horizontal = 22.dp, vertical = 12.dp), fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            } else if (period?.year != null) {
+                item { Header(periodLabel(period.year, period.month), period.km, period.flights) }
+                item { TripCard(allTrips, vm.moods, onTrip) }
+            } else {
+                val byYear = allTrips.groupBy { it.start.year }
+                for ((y, list) in byYear) {
+                    item(key = "h$y") { Header(yearLabel(y), list.sumOf { it.km }, list.sumOf { it.flights }) }
+                    item(key = "c$y") { TripCard(list, vm.moods, onTrip) }
+                }
+            }
+            val cd = period?.countryDays ?: emptyList()
+            if (cd.isNotEmpty()) {
+                item { Header("Paesi", -1.0, 0) }
+                item {
+                    ListCard(cd.map { (c, d) -> Triple(WorldLoader.flag(c.iso2), c.name, daysText(d)) }) { i -> onCountry(cd[i].first.a3) }
+                }
+            }
+            if (period != null && allTrips.isNotEmpty()) {
+                item { Header("Statistiche", -1.0, 0) }
+                item { StatsCard(period, vm.moods) }
+            }
         }
         item { Spacer(Modifier.height(40.dp).navigationBarsPadding()) }
+    }
+}
+
+private fun daysText(d: Int) = if (d == 1) "1 giorno" else "$d giorni"
+
+@Composable
+private fun ListCard(rows: List<Triple<String, String, String>>, onClick: (Int) -> Unit) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(CardBg)) {
+        rows.forEachIndexed { i, (icon, title, right) ->
+            if (i > 0) HorizontalDivider(Modifier.padding(start = 84.dp), color = Color(0xFF2A2A2C))
+            Row(
+                Modifier.fillMaxWidth().clickable { onClick(i) }.padding(horizontal = 18.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(Modifier.size(48.dp).clip(CircleShape).background(Color(0xFF2C2C2E)), contentAlignment = Alignment.Center) {
+                    Text(icon, fontSize = 24.sp)
+                }
+                Spacer(Modifier.width(16.dp))
+                Text(title, fontSize = 18.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(right, color = Grey, fontSize = 15.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatsCard(p: Period, moods: Map<Long, Float>) {
+    val trips = p.trips
+    val longest = trips.maxByOrNull { ChronoUnit.DAYS.between(it.start, it.end) }
+    val farthest = trips.maxByOrNull { it.km }
+    val topForeign = p.countryDays.drop(1).firstOrNull()
+    val rows = ArrayList<Triple<String, String, String>>()
+    rows.add(Triple("✈️", "In aereo", kmText(p.flightKm) + " · ${p.flights} voli"))
+    rows.add(Triple("🚗", "A terra", kmText((p.km - p.flightKm).coerceAtLeast(0.0))))
+    if (longest != null) rows.add(Triple("🗓️", "Viaggio più lungo", longest.title + " · " + daysText((ChronoUnit.DAYS.between(longest.start, longest.end) + 1).toInt())))
+    if (farthest != null) rows.add(Triple("📏", "Più km", farthest.title + " · " + kmText(farthest.km)))
+    if (topForeign != null) rows.add(Triple(WorldLoader.flag(topForeign.first.iso2), "Paese estero preferito", topForeign.first.name))
+    if (moods.isNotEmpty()) {
+        val tripDays = HashSet<Long>()
+        for (t in trips) {
+            var d = t.start.toEpochDay()
+            while (d <= t.end.toEpochDay()) { tripDays.add(d); d++ }
+        }
+        val inTrip = moods.filterKeys { it in tripDays }.values
+        val home = moods.filterKeys { it !in tripDays }.values
+        if (inTrip.isNotEmpty() && home.isNotEmpty()) {
+            rows.add(Triple(moodEmoji(inTrip.average()), "Umore in viaggio", moodEmoji(inTrip.average()) + " vs casa " + moodEmoji(home.average())))
+        }
+    }
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(CardBg)) {
+        rows.forEachIndexed { i, (icon, title, value) ->
+            if (i > 0) HorizontalDivider(Modifier.padding(start = 84.dp), color = Color(0xFF2A2A2C))
+            Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(48.dp).clip(CircleShape).background(Color(0xFF2C2C2E)), contentAlignment = Alignment.Center) {
+                    Text(icon, fontSize = 22.sp)
+                }
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(title, color = Grey, fontSize = 14.sp)
+                    Text(value, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+fun moodEmoji(v: Double): String = when {
+    v >= 4.5 -> "😄"
+    v >= 3.5 -> "🙂"
+    v >= 2.5 -> "😐"
+    v >= 1.5 -> "🙁"
+    else -> "😞"
+}
+
+fun tripMood(t: Trip, moods: Map<Long, Float>): Double? {
+    if (moods.isEmpty()) return null
+    val v = (t.start.toEpochDay()..t.end.toEpochDay()).mapNotNull { moods[it] }
+    return if (v.isEmpty()) null else v.average()
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PinSheet(info: PinInfo, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    ModalBottomSheet(onDismissRequest = onClose, containerColor = SheetBg, contentColor = Color.White) {
+        Column(Modifier.padding(horizontal = 20.dp).navigationBarsPadding()) {
+            Text("📍 " + info.name, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+            val f = info.first
+            val l = info.last
+            if (f != null && l != null) {
+                Text(
+                    (if (f == l) DM.format(f) + " " + f.year else DM.format(f) + " " + f.year + " - " + DM.format(l) + " " + l.year) +
+                        " · " + daysText(info.days),
+                    color = Grey, fontSize = 15.sp
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            if (info.photos.isEmpty()) {
+                Text("Nessuna foto del telefono scattata qui.", color = Grey)
+                Spacer(Modifier.height(24.dp))
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    items(info.photos) { uri ->
+                        val bmp by produceState<android.graphics.Bitmap?>(null, uri) {
+                            value = withContext(Dispatchers.IO) { PhotoQuery.thumb(ctx, uri, 300) }
+                        }
+                        Box(
+                            Modifier.aspectRatio(1f).clip(RoundedCornerShape(8.dp)).background(CardBg).clickable {
+                                try {
+                                    ctx.startActivity(
+                                        Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/*")
+                                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    )
+                                } catch (e: Exception) {
+                                }
+                            }
+                        ) {
+                            bmp?.let {
+                                Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
     }
 }
 
@@ -412,7 +659,7 @@ private fun Header(title: String, km: Double, flights: Int) {
 }
 
 @Composable
-private fun TripCard(trips: List<Trip>, onTrip: (Trip) -> Unit) {
+private fun TripCard(trips: List<Trip>, moods: Map<Long, Float>, onTrip: (Trip) -> Unit) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(CardBg).padding(bottom = 4.dp)) {
         trips.forEachIndexed { i, t ->
             if (i > 0) HorizontalDivider(Modifier.padding(start = 92.dp), color = Color(0xFF2A2A2C))
@@ -432,7 +679,8 @@ private fun TripCard(trips: List<Trip>, onTrip: (Trip) -> Unit) {
                 Column(horizontalAlignment = Alignment.End) {
                     Text(kmText(t.km), fontSize = 17.sp)
                     val days = ChronoUnit.DAYS.between(t.start, t.end) + 1
-                    val sub = (if (days == 1L) "1 giorno" else "$days giorni") + if (t.flights > 0) " · ✈" else ""
+                    val mood = tripMood(t, moods)?.let { " " + moodEmoji(it) } ?: ""
+                    val sub = (if (days == 1L) "1 giorno" else "$days giorni") + (if (t.flights > 0) " · ✈" else "") + mood
                     Text(sub, color = Grey, fontSize = 14.sp)
                 }
             }
@@ -474,7 +722,7 @@ private fun RoundButton(icon: ImageVector, onClick: () -> Unit) {
     }
 }
 
-private val DM = DateTimeFormatter.ofPattern("d MMM", Locale.ITALIAN)
+internal val DM = DateTimeFormatter.ofPattern("d MMM", Locale.ITALIAN)
 
 fun dates(s: LocalDate, e: LocalDate): String = when {
     s == e -> DM.format(s)

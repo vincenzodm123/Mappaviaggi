@@ -22,6 +22,12 @@ class Flight(val t0: Long, val t1: Long)
 class Collector {
     val pts = ArrayList<Pt>()
     val flights = ArrayList<Flight>()
+    val moods = HashMap<Long, MutableList<Int>>() // giorno -> voti umore (1-5) da Daylio
+
+    @Synchronized
+    fun mood(day: Long, score: Int) {
+        moods.getOrPut(day) { ArrayList() }.add(score)
+    }
 
     @Synchronized
     fun pt(t: Long, lat: Double, lon: Double, src: Int) {
@@ -42,10 +48,13 @@ class Collector {
 class Store(dir: File) {
     private val pf = File(dir, "points.bin")
     private val ff = File(dir, "flights.bin")
+    private val mf = File(dir, "moods.bin")
 
     var points: List<Pt> = emptyList()
         private set
     var flights: List<Flight> = emptyList()
+        private set
+    var moods: Map<Long, Float> = emptyMap()
         private set
 
     private data class K(val s: Long, val a: Long, val b: Long)
@@ -54,6 +63,7 @@ class Store(dir: File) {
     fun load() {
         points = readPoints()
         flights = readFlights()
+        moods = readMoods()
     }
 
     /** Unisce i nuovi dati, toglie i doppioni e salva. Ritorna quanti punti nuovi. */
@@ -69,6 +79,12 @@ class Store(dir: File) {
         write(out, fl)
         points = out
         flights = fl
+        if (c.moods.isNotEmpty()) {
+            val m = HashMap(moods)
+            for ((d, l) in c.moods) m[d] = l.average().toFloat()
+            writeMoods(m)
+            moods = m
+        }
         return out.size - before
     }
 
@@ -76,8 +92,10 @@ class Store(dir: File) {
     fun clear() {
         pf.delete()
         ff.delete()
+        mf.delete()
         points = emptyList()
         flights = emptyList()
+        moods = emptyMap()
     }
 
     private fun key(p: Pt) = K(p.t / 1000, Math.round(p.lat * 1e4), Math.round(p.lon * 1e4))
@@ -119,6 +137,74 @@ class Store(dir: File) {
         } catch (e: Exception) {
             emptyList()
         }
+    }
+
+    private fun writeMoods(m: Map<Long, Float>) {
+        DataOutputStream(BufferedOutputStream(FileOutputStream(mf))).use { o ->
+            o.writeInt(m.size)
+            for ((d, v) in m) {
+                o.writeLong(d); o.writeFloat(v)
+            }
+        }
+    }
+
+    private fun readMoods(): Map<Long, Float> {
+        if (!mf.exists()) return emptyMap()
+        return try {
+            DataInputStream(BufferedInputStream(FileInputStream(mf))).use { i ->
+                val n = i.readInt()
+                val out = HashMap<Long, Float>(n)
+                repeat(n) {
+                    val d = i.readLong()
+                    val v = i.readFloat()
+                    out[d] = v
+                }
+                out
+            }
+        } catch (e: Exception) {
+            emptyMap()
+        }
+    }
+
+    /** Backup: zip con i file dei dati + le case scelte. */
+    @Synchronized
+    fun exportTo(out: java.io.OutputStream, homes: String) {
+        java.util.zip.ZipOutputStream(BufferedOutputStream(out)).use { z ->
+            for (f in listOf(pf, ff, mf)) {
+                if (!f.exists()) continue
+                z.putNextEntry(java.util.zip.ZipEntry(f.name))
+                FileInputStream(f).use { it.copyTo(z) }
+                z.closeEntry()
+            }
+            z.putNextEntry(java.util.zip.ZipEntry("homes.txt"))
+            z.write(homes.toByteArray(Charsets.UTF_8))
+            z.closeEntry()
+        }
+    }
+
+    /** Ripristina un backup unendolo ai dati attuali. Ritorna il testo delle case, se presente. */
+    @Synchronized
+    fun importFrom(input: java.io.InputStream, dir: File): String? {
+        val tmp = File(dir, "restore").apply { deleteRecursively(); mkdirs() }
+        var homes: String? = null
+        java.util.zip.ZipInputStream(BufferedInputStream(input)).use { z ->
+            var e = z.nextEntry
+            while (e != null) {
+                val name = File(e.name).name
+                if (name == "homes.txt") homes = z.readBytes().toString(Charsets.UTF_8)
+                else if (name in setOf("points.bin", "flights.bin", "moods.bin")) FileOutputStream(File(tmp, name)).use { z.copyTo(it) }
+                e = z.nextEntry
+            }
+        }
+        val other = Store(tmp)
+        other.load()
+        val c = Collector()
+        c.pts.addAll(other.points)
+        c.flights.addAll(other.flights)
+        for ((d, v) in other.moods) c.moods[d] = mutableListOf(Math.round(v))
+        add(c)
+        tmp.deleteRecursively()
+        return homes
     }
 
     private fun readFlights(): List<Flight> {

@@ -28,6 +28,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
+class PinInfo(
+    val name: String,
+    val first: java.time.LocalDate?,
+    val last: java.time.LocalDate?,
+    val days: Int,
+    val photos: List<Uri>
+)
+
 class MainVM(app: Application) : AndroidViewModel(app) {
     private val store = Store(app.filesDir)
 
@@ -44,6 +52,14 @@ class MainVM(app: Application) : AndroidViewModel(app) {
     var homes: List<Home> by mutableStateOf(emptyList())
         private set
     var placeNames: Map<String, String> by mutableStateOf(emptyMap())
+        private set
+    var country: String? by mutableStateOf(null)
+        private set
+    var moods: Map<Long, Float> by mutableStateOf(emptyMap())
+        private set
+    var onThisDay: List<Pair<Int, String>> by mutableStateOf(emptyList())
+        private set
+    var pinInfo: PinInfo? by mutableStateOf(null)
         private set
     var trip: Trip? by mutableStateOf(null)
         private set
@@ -82,6 +98,8 @@ class MainVM(app: Application) : AndroidViewModel(app) {
         val h = homes
         val a = withContext(Dispatchers.Default) { Analyzer.run(store.points, store.flights, world, h) }
         analysis = a
+        moods = store.moods
+        if (country != null && country !in a.ctry.mapNotNull { it?.a3 }.toSet()) country = null
         if (firstLoad || (year != null && year !in a.years)) {
             year = a.years.firstOrNull()
             month = null
@@ -93,11 +111,134 @@ class MainVM(app: Application) : AndroidViewModel(app) {
         busy = null
         nameTrips(a)
         namePlaces(a)
+        computeOnThisDay(a)
+        updateWidget(a)
+    }
+
+    fun selectCountry(a3: String?) {
+        country = a3
+        selectTrip(null)
+    }
+
+    private fun computeOnThisDay(a: Analysis) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            val list = withContext(Dispatchers.IO) {
+                Analyzer.onThisDay(a, java.time.LocalDate.now()).map { (y, p) ->
+                    y to (geoName(ctx, p.lat, p.lon) ?: world?.find(p.lat, p.lon)?.name ?: "")
+                }
+            }
+            onThisDay = list.filter { it.second.isNotBlank() }
+        }
+    }
+
+    private fun geoName(ctx: Context, lat: Double, lon: Double): String? {
+        val cache = ctx.getSharedPreferences("places", Context.MODE_PRIVATE)
+        val key = placeKey(lat, lon)
+        cache.getString(key, null)?.let { return it }
+        if (!Geocoder.isPresent()) return null
+        val name = try {
+            @Suppress("DEPRECATION")
+            val ad = Geocoder(ctx, Locale.getDefault()).getFromLocation(lat, lon, 1)?.firstOrNull()
+            ad?.locality ?: ad?.subAdminArea ?: ad?.adminArea
+        } catch (e: Exception) {
+            null
+        }
+        if (name != null) cache.edit().putString(key, name).apply()
+        return name
+    }
+
+    // ---------- foto del segnaposto ----------
+
+    fun openPin(index: Int, drawing: Drawing) {
+        val ll = drawing.pinLatLon
+        if (2 * index + 1 >= ll.size) return
+        val lat = ll[2 * index]
+        val lon = ll[2 * index + 1]
+        val a = analysis ?: return
+        val t = trip
+        val y = year
+        val m = month
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            val info = withContext(Dispatchers.IO) {
+                val near = a.pts.filterIndexed { i, p ->
+                    (t == null || p.t in t.t0 until t.t1) &&
+                        (t != null || ((y == null || a.ym[i] / 100 == y) && (m == null || a.ym[i] % 100 == m))) &&
+                        Analyzer.dist(p.lat, p.lon, lat, lon) < 25.0
+                }
+                val days = near.map { java.time.Instant.ofEpochMilli(it.t).atZone(java.time.ZoneId.systemDefault()).toLocalDate() }.toSortedSet()
+                val times = near.filter { it.src == app.mappaviaggi.data.Src.GALLERY }.map { it.t }.distinct()
+                PinInfo(
+                    geoName(ctx, lat, lon) ?: world?.find(lat, lon)?.name ?: "Luogo",
+                    days.firstOrNull(), days.lastOrNull(), days.size,
+                    PhotoQuery.byTimes(ctx, times)
+                )
+            }
+            pinInfo = info
+        }
+    }
+
+    fun closePin() {
+        pinInfo = null
+    }
+
+    // ---------- backup ----------
+
+    fun exportBackup(uri: Uri) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    ctx.contentResolver.openOutputStream(uri)?.use { store.exportTo(it, prefs.getString("list", "") ?: "") }
+                    true
+                } catch (e: Exception) {
+                    false
+                }
+            }
+            messages.tryEmit(if (ok) "Backup salvato" else "Backup non riuscito")
+        }
+    }
+
+    fun restoreBackup(uri: Uri) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            busy = "Ripristino…"
+            val homesTxt = withContext(Dispatchers.IO) {
+                try {
+                    ctx.contentResolver.openInputStream(uri)?.use { store.importFrom(it, ctx.cacheDir) }
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            if (!homesTxt.isNullOrBlank() && homes.isEmpty()) {
+                prefs.edit().putString("list", homesTxt).apply()
+                homes = loadHomes()
+            }
+            messages.tryEmit("Backup ripristinato")
+            reanalyze()
+        }
+    }
+
+    // ---------- widget ----------
+
+    private fun updateWidget(a: Analysis) {
+        val ctx = getApplication<Application>()
+        val w = world
+        val y = a.years.firstOrNull() ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val p = Analyzer.period(a, y, null)
+                GlobeWidget.render(ctx, w, p, yearLabel(y))
+            } catch (e: Exception) {
+            }
+        }
     }
 
     fun setFilter(y: Int?, m: Int?) {
         year = y
         month = if (y == null) null else m
+        country = null
         selectTrip(null)
         updatePeriod()
     }

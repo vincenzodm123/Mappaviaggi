@@ -4,3 +4,4 @@ local.properties
 .idea/
 *.iml
 app/src/main/assets/ne_*.geojson
+app/src/main/assets/regions.json

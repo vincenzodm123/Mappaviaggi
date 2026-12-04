@@ -60,7 +60,7 @@ class MainVM(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun setBusy(msg: String?) {
+    private fun postBusy(msg: String?) {
         viewModelScope.launch(Dispatchers.Main) { busy = msg }
     }
 
@@ -99,12 +99,12 @@ class MainVM(app: Application) : AndroidViewModel(app) {
                 var errors = 0
                 for (u in uris) {
                     try {
-                        Importer.importUri(getApplication(), u, c) { setBusy(it) }
+                        Importer.importUri(getApplication(), u, c) { postBusy(it) }
                     } catch (e: Exception) {
                         errors++
                     }
                 }
-                setBusy("Salvo…")
+                postBusy("Salvo…")
                 Triple(store.add(c), c.flights.size, errors)
             }
             messages.tryEmit(
@@ -121,10 +121,10 @@ class MainVM(app: Application) : AndroidViewModel(app) {
             val added = withContext(Dispatchers.IO) {
                 val c = Collector()
                 try {
-                    Importer.importGallery(getApplication(), c) { setBusy(it) }
+                    Importer.importGallery(getApplication(), c) { postBusy(it) }
                 } catch (e: Exception) {
                 }
-                setBusy("Salvo…")
+                postBusy("Salvo…")
                 store.add(c)
             }
             messages.tryEmit("Aggiunti $added punti dalle foto del telefono")

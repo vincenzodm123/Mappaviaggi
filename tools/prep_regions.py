@@ -65,3 +65,6 @@ for a3, fs in by_country.items():
 
 json.dump({"r": out}, open(dst, "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
 print("regioni:", len(out), "paesi:", len(by_country))
+for a3 in ("ITA", "FRA", "ESP", "DEU", "USA", "CHE"):
+    names = sorted(o["n"] for o in out if o["a"] == a3)
+    print(a3, len(names), ", ".join(names[:25]))

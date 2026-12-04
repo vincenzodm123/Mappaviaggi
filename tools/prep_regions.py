@@ -60,6 +60,7 @@ for a3, fs in by_country.items():
                     flat += [round(x, 3), round(y, 3)]
                 if len(flat) >= 8:
                     rings.append(flat)
+        name = {"Apulia": "Puglia", "Sicily": "Sicilia"}.get(name, name)
         if rings:
             out.append({"a": a3, "n": name, "g": rings})
 

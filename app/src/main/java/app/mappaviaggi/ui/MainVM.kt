@@ -13,6 +13,8 @@ import androidx.lifecycle.viewModelScope
 import app.mappaviaggi.analysis.Analysis
 import app.mappaviaggi.analysis.Analyzer
 import app.mappaviaggi.analysis.Drawing
+import app.mappaviaggi.analysis.Home
+import app.mappaviaggi.analysis.Period
 import app.mappaviaggi.analysis.Trip
 import app.mappaviaggi.data.Collector
 import app.mappaviaggi.data.DriveImport
@@ -33,7 +35,16 @@ class MainVM(app: Application) : AndroidViewModel(app) {
         private set
     var analysis: Analysis? by mutableStateOf(null)
         private set
+    var period: Period? by mutableStateOf(null)
+        private set
     var year: Int? by mutableStateOf(null)
+        private set
+    var month: Int? by mutableStateOf(null)
+        private set
+    var homes: List<Home> by mutableStateOf(emptyList())
+        private set
+    var placeNames: Map<String, String> by mutableStateOf(emptyMap())
+        private set
     var trip: Trip? by mutableStateOf(null)
         private set
     var tripDrawing: Drawing by mutableStateOf(Drawing.EMPTY)
@@ -46,7 +57,10 @@ class MainVM(app: Application) : AndroidViewModel(app) {
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     private var firstLoad = true
 
+    private val prefs = app.getSharedPreferences("homes", Context.MODE_PRIVATE)
+
     init {
+        homes = loadHomes()
         viewModelScope.launch {
             busy = "Preparo la mappa…"
             val w = withContext(Dispatchers.IO) {
@@ -65,15 +79,107 @@ class MainVM(app: Application) : AndroidViewModel(app) {
 
     private suspend fun reanalyze() {
         busy = "Calcolo viaggi…"
-        val a = withContext(Dispatchers.Default) { Analyzer.run(store.points, store.flights, world) }
+        val h = homes
+        val a = withContext(Dispatchers.Default) { Analyzer.run(store.points, store.flights, world, h) }
         analysis = a
         if (firstLoad || (year != null && year !in a.years)) {
             year = a.years.firstOrNull()
+            month = null
             firstLoad = false
         }
         trip = null
+        tripDrawing = Drawing.EMPTY
+        updatePeriod()
         busy = null
         nameTrips(a)
+        namePlaces(a)
+    }
+
+    fun setFilter(y: Int?, m: Int?) {
+        year = y
+        month = if (y == null) null else m
+        selectTrip(null)
+        updatePeriod()
+    }
+
+    private fun updatePeriod() {
+        val a = analysis ?: return
+        val y = year
+        val m = month
+        viewModelScope.launch {
+            val p = withContext(Dispatchers.Default) { Analyzer.period(a, y, m) }
+            if (year == y && month == m && analysis === a) period = p
+        }
+    }
+
+    // ---------- residenza e domicilio ----------
+
+    private fun loadHomes(): List<Home> {
+        val raw = prefs.getString("list", "") ?: ""
+        return raw.split("\n").mapNotNull { line ->
+            val f = line.split("|")
+            if (f.size < 4) null else {
+                val la = f[0].toDoubleOrNull()
+                val lo = f[1].toDoubleOrNull()
+                val t = f[2].toIntOrNull()
+                if (la == null || lo == null || t == null) null else Home(la, lo, t, f[3])
+            }
+        }
+    }
+
+    /** type: 0 residenza, 1 domicilio, 2 abituale, -1 togli */
+    fun setHome(lat: Double, lon: Double, name: String, type: Int) {
+        val rest = homes.filter { Analyzer.dist(it.lat, it.lon, lat, lon) > 5.0 && (type > 1 || it.type != type) }
+        val list = if (type < 0) rest else rest + Home(lat, lon, type, name)
+        homes = list
+        prefs.edit().putString("list", list.joinToString("\n") { "${it.lat}|${it.lon}|${it.type}|${it.name.replace("|", " ")}" }).apply()
+        viewModelScope.launch { reanalyze() }
+    }
+
+    fun searchPlace(q: String, onFound: (Double, Double, String) -> Unit) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                try {
+                    @Suppress("DEPRECATION")
+                    Geocoder(ctx, Locale.getDefault()).getFromLocationName(q, 1)?.firstOrNull()
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            if (r == null) messages.tryEmit("Luogo non trovato") else onFound(r.latitude, r.longitude, r.locality ?: q)
+        }
+    }
+
+    fun placeKey(lat: Double, lon: Double) = String.format(Locale.US, "%.2f,%.2f", lat, lon)
+
+    private fun namePlaces(a: Analysis) {
+        val ctx = getApplication<Application>()
+        if (!Geocoder.isPresent()) return
+        viewModelScope.launch {
+            val names = withContext(Dispatchers.IO) {
+                val cache = ctx.getSharedPreferences("places", Context.MODE_PRIVATE)
+                val gc = Geocoder(ctx, Locale.getDefault())
+                val out = HashMap<String, String>()
+                for (p in a.candidates) {
+                    val key = placeKey(p.lat, p.lon)
+                    var name = cache.getString(key, null)
+                    if (name == null) {
+                        name = try {
+                            @Suppress("DEPRECATION")
+                            val ad = gc.getFromLocation(p.lat, p.lon, 1)?.firstOrNull()
+                            ad?.locality ?: ad?.subAdminArea ?: ad?.adminArea
+                        } catch (e: Exception) {
+                            null
+                        }
+                        if (name != null) cache.edit().putString(key, name).apply()
+                    }
+                    if (name != null) out[key] = name
+                }
+                out
+            }
+            placeNames = names
+        }
     }
 
     fun selectTrip(t: Trip?) {
@@ -175,9 +281,9 @@ class MainVM(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 val prefs = ctx.getSharedPreferences("places", Context.MODE_PRIVATE)
-                val gc = Geocoder(ctx, Locale.ITALIAN)
+                val gc = Geocoder(ctx, Locale.getDefault())
                 for (t in todo) {
-                    val key = String.format(Locale.US, "%.2f,%.2f", t.focusLat, t.focusLon)
+                    val key = placeKey(t.focusLat, t.focusLon)
                     var name = prefs.getString(key, null)
                     if (name == null) {
                         name = try {

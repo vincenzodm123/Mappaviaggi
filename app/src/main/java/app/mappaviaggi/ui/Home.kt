@@ -26,7 +26,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,6 +46,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -92,7 +96,8 @@ fun Home(vm: MainVM = viewModel()) {
     val scope = rememberCoroutineScope()
     val cam = remember { GlobeCamera() }
     val a = vm.analysis
-    val period: Period? = a?.let { an -> vm.year?.let { an.byYear[it] } ?: an.all }
+    val period: Period? = vm.period
+    var showHomes by remember { mutableStateOf(false) }
     var showImport by remember { mutableStateOf(false) }
     var showYears by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
@@ -196,11 +201,11 @@ fun Home(vm: MainVM = viewModel()) {
                     }
                     DropdownMenu(expanded = showYears, onDismissRequest = { showYears = false }) {
                         DropdownMenuItem(text = { Text("Tutti gli anni") }, onClick = {
-                            vm.year = null; vm.selectTrip(null); showYears = false
+                            vm.setFilter(null, null); showYears = false
                         })
                         a?.years?.forEach { y ->
                             DropdownMenuItem(text = { Text(y.toString()) }, onClick = {
-                                vm.year = y; vm.selectTrip(null); showYears = false
+                                vm.setFilter(y, null); showYears = false
                             })
                         }
                     }
@@ -213,7 +218,7 @@ fun Home(vm: MainVM = viewModel()) {
                         period?.let { p ->
                             scope.launch {
                                 val bmp = layer.toImageBitmap().asAndroidBitmap()
-                                Share.share(ctx, bmp, yearLabel(vm.year), p)
+                                Share.share(ctx, bmp, periodLabel(vm.year, vm.month), p)
                             }
                         }
                     },
@@ -224,6 +229,20 @@ fun Home(vm: MainVM = viewModel()) {
                         Spacer(Modifier.width(8.dp))
                         Text("Condividi", fontSize = 17.sp, fontWeight = FontWeight.Medium)
                     }
+                }
+            }
+
+            // mesi dell'anno scelto
+            val y = vm.year
+            val months = y?.let { a?.months?.get(it) } ?: emptyList()
+            if (y != null && selTrip == null && months.isNotEmpty()) {
+                LazyRow(
+                    Modifier.fillMaxWidth().statusBarsPadding().padding(top = 76.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item { Chip("Tutto l'anno", vm.month == null) { vm.setFilter(y, null) } }
+                    items(months) { m -> Chip(monthShort(m), vm.month == m) { vm.setFilter(y, m) } }
                 }
             }
 
@@ -281,6 +300,10 @@ fun Home(vm: MainVM = viewModel()) {
                     "📱", "Foto sul telefono",
                     "Legge la posizione dalle foto salvate sul telefono."
                 ) { showImport = false; askPerms.launch(perms) }
+                ImportRow(
+                    "🏠", "Residenza e domicilio",
+                    "Scegli dove abiti: i viaggi partono da lì."
+                ) { showImport = false; showHomes = true }
                 Spacer(Modifier.height(8.dp))
                 TextButton(onClick = { showImport = false; confirmClear = true }) {
                     Text("Cancella tutti i dati", color = Color(0xFFFF6B6B))
@@ -291,6 +314,10 @@ fun Home(vm: MainVM = viewModel()) {
                 )
             }
         }
+    }
+
+    if (showHomes) {
+        HomesSheet(vm) { showHomes = false }
     }
 
     if (confirmClear) {
@@ -333,16 +360,32 @@ private fun SheetContent(vm: MainVM, period: Period?, onImport: () -> Unit, onTr
                 }
             }
         } else if (period?.year != null) {
-            item { Header(yearLabel(period.year), period.km, period.flights) }
+            item { Header(periodLabel(period.year, period.month), period.km, period.flights) }
             item { TripCard(trips, onTrip) }
         } else {
             val byYear = trips.groupBy { it.start.year }
             for ((y, list) in byYear) {
-                item(key = "h$y") {
-                    val p = vm.analysis?.byYear?.get(y)
-                    Header(yearLabel(y), p?.km ?: 0.0, p?.flights ?: 0)
-                }
+                item(key = "h$y") { Header(yearLabel(y), list.sumOf { it.km }, list.sumOf { it.flights }) }
                 item(key = "c$y") { TripCard(list, onTrip) }
+            }
+        }
+        val cd = period?.countryDays ?: emptyList()
+        if (cd.isNotEmpty()) {
+            item { Header("Paesi", -1.0, 0) }
+            item {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(CardBg)) {
+                    cd.forEachIndexed { i, (c, days) ->
+                        if (i > 0) HorizontalDivider(Modifier.padding(start = 92.dp), color = Color(0xFF2A2A2C))
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(48.dp).clip(CircleShape).background(Color(0xFF2C2C2E)), contentAlignment = Alignment.Center) {
+                                Text(WorldLoader.flag(c.iso2), fontSize = 26.sp)
+                            }
+                            Spacer(Modifier.width(16.dp))
+                            Text(c.name, fontSize = 18.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(if (days == 1) "1 giorno" else "$days giorni", color = Grey, fontSize = 15.sp)
+                        }
+                    }
+                }
             }
         }
         item { Spacer(Modifier.height(40.dp).navigationBarsPadding()) }
@@ -361,8 +404,10 @@ private fun Stat(value: String, label: String, modifier: Modifier) {
 private fun Header(title: String, km: Double, flights: Int) {
     Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-        val extra = if (flights > 0) " · ✈ $flights" else ""
-        Text(kmText(km) + extra, color = Grey, fontSize = 16.sp)
+        if (km >= 0) {
+            val extra = if (flights > 0) " · ✈ $flights" else ""
+            Text(kmText(km) + extra, color = Grey, fontSize = 16.sp)
+        }
     }
 }
 
@@ -443,6 +488,95 @@ fun pct(p: Double): String = when {
     p <= 0.0 -> "0%"
     p < 1.0 -> String.format(Locale.ITALIAN, "%.1f%%", p)
     else -> "${Math.round(p)}%"
+}
+
+private val MONTHS = listOf("gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic")
+private val MONTHS_LONG = listOf(
+    "Gennaio", "Febbraio", "Marzo", "Aprile", "Maggio", "Giugno",
+    "Luglio", "Agosto", "Settembre", "Ottobre", "Novembre", "Dicembre"
+)
+
+fun monthShort(m: Int) = MONTHS[(m - 1).coerceIn(0, 11)]
+
+fun periodLabel(y: Int?, m: Int?): String =
+    if (y != null && m != null) "${MONTHS_LONG[(m - 1).coerceIn(0, 11)]} $y" else yearLabel(y)
+
+@Composable
+private fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick, shape = RoundedCornerShape(50),
+        color = if (selected) Color.White else ButtonBg,
+        contentColor = if (selected) Color.Black else Color.White
+    ) {
+        Text(text, Modifier.padding(horizontal = 16.dp, vertical = 9.dp), fontSize = 15.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HomesSheet(vm: MainVM, onClose: () -> Unit) {
+    var query by remember { mutableStateOf("") }
+    var found by remember { mutableStateOf<Triple<Double, Double, String>?>(null) }
+    ModalBottomSheet(
+        onDismissRequest = onClose,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = SheetBg, contentColor = Color.White
+    ) {
+        LazyColumn(Modifier.padding(horizontal = 20.dp).navigationBarsPadding()) {
+            item {
+                Text("Residenza e domicilio", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Text("Quando sei lontano più di 100 km da questi posti, è un viaggio.", color = Grey, fontSize = 14.sp)
+                Spacer(Modifier.height(16.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = query, onValueChange = { query = it }, singleLine = true,
+                        placeholder = { Text("Cerca una città") }, modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        onClick = { if (query.isNotBlank()) vm.searchPlace(query.trim()) { la, lo, n -> found = Triple(la, lo, n) } },
+                        shape = RoundedCornerShape(50), color = Color.White, contentColor = Color.Black
+                    ) { Text("Cerca", Modifier.padding(horizontal = 18.dp, vertical = 12.dp)) }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+            found?.let { f ->
+                item { HomeRow(vm, f.first, f.second, f.third, null) }
+            }
+            if (vm.homes.isNotEmpty()) {
+                item { Text("Scelti", color = Grey, modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)) }
+                items(vm.homes) { h -> HomeRow(vm, h.lat, h.lon, h.name, null) }
+            }
+            val cands = vm.analysis?.candidates ?: emptyList()
+            if (cands.isNotEmpty()) {
+                item { Text("Dove passi più giorni", color = Grey, modifier = Modifier.padding(top = 12.dp, bottom = 4.dp)) }
+                items(cands) { p ->
+                    val name = vm.placeNames[vm.placeKey(p.lat, p.lon)]
+                        ?: String.format(Locale.ITALIAN, "%.2f, %.2f", p.lat, p.lon)
+                    HomeRow(vm, p.lat, p.lon, name, p.days)
+                }
+            }
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun HomeRow(vm: MainVM, lat: Double, lon: Double, name: String, days: Int?) {
+    val cur = vm.homes.firstOrNull { app.mappaviaggi.analysis.Analyzer.dist(it.lat, it.lon, lat, lon) <= 5.0 }?.type ?: -1
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp).clip(RoundedCornerShape(20.dp)).background(CardBg).padding(14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(name, fontSize = 17.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            if (days != null) Text("$days giorni", color = Grey, fontSize = 14.sp)
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("Residenza", "Domicilio", "Abituale").forEachIndexed { t, label ->
+                Chip(label, cur == t) { vm.setHome(lat, lon, name, if (cur == t) -1 else t) }
+            }
+        }
+    }
 }
 
 fun yearLabel(y: Int?): String = when (y) {

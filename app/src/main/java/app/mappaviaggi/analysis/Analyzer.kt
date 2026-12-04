@@ -49,9 +49,17 @@ class Drawing(val lines: List<Line>, val pins: FloatArray, val dots: FloatArray)
     }
 }
 
+/** Un posto dove passi tanti giorni: candidato a residenza/domicilio. */
+class Place(val lat: Double, val lon: Double, val days: Int, val country: Country?)
+
+/** Casa scelta dall'utente. type: 0 residenza, 1 domicilio, 2 abituale */
+class Home(val lat: Double, val lon: Double, val type: Int, val name: String)
+
 class Period(
     val year: Int?,
+    val month: Int?,
     val countries: Set<String>,
+    val countryDays: List<Pair<Country, Int>>,
     val trips: List<Trip>,
     val km: Double,
     val flights: Int,
@@ -62,19 +70,21 @@ class Period(
 
 class Analysis(
     val years: List<Int>,
-    val all: Period,
-    val byYear: Map<Int, Period>,
+    val months: Map<Int, List<Int>>,
     val legs: List<Leg>,
     val pts: List<Pt>,
     val flights: List<Flight>,
-    val homeIso: String,
-    val homeName: String
-) {
-    val trips: List<Trip> get() = all.trips
-}
+    val trips: List<Trip>,
+    val candidates: List<Place>,
+    val homeA3: String?,
+    internal val ym: IntArray,
+    internal val day: LongArray,
+    internal val ctry: Array<Country?>,
+    internal val world: World?
+)
 
 object Analyzer {
-    private const val BASE_DAYS = 30 // giorni minimi in un posto per considerarlo "casa"
+    private const val BASE_DAYS = 30 // giorni minimi in un posto per considerarlo "casa" (automatico)
     private const val BASE_KM = 100.0 // oltre questa distanza da casa sei in viaggio
 
     fun dist(aLat: Double, aLon: Double, bLat: Double, bLon: Double): Double {
@@ -86,26 +96,14 @@ object Analyzer {
         return 2 * 6371.0 * asin(min(1.0, sqrt(h)))
     }
 
-    fun run(pts: List<Pt>, flights: List<Flight>, world: World?): Analysis {
-        if (pts.isEmpty()) {
-            val empty = Period(null, emptySet(), emptyList(), 0.0, 0, 0.0, Drawing.EMPTY, 0)
-            return Analysis(emptyList(), empty, emptyMap(), emptyList(), pts, flights, "", "")
-        }
+    fun run(pts: List<Pt>, flights: List<Flight>, world: World?, homes: List<Home>): Analysis {
         val zone = ZoneId.systemDefault()
         val n = pts.size
         val day = LongArray(n) { Instant.ofEpochMilli(pts[it].t).atZone(zone).toLocalDate().toEpochDay() }
+        val ym = IntArray(n) { LocalDate.ofEpochDay(day[it]).let { d -> d.year * 100 + d.monthValue } }
         val ctry = Array<Country?>(n) { world?.find(pts[it].lat, pts[it].lon) }
 
-        // Paese di casa = quello con più giorni
-        val daysByCountry = HashMap<String, HashSet<Long>>()
-        for (i in 0 until n) {
-            val c = ctry[i] ?: continue
-            daysByCountry.getOrPut(c.a3) { HashSet() }.add(day[i])
-        }
-        val home = daysByCountry.maxByOrNull { it.value.size }?.key
-        val homeC = home?.let { world?.byA3?.get(it) }
-
-        // Basi = posti dove passi tanti giorni (es. casa, lavoro, casa dei genitori)
+        // Posti frequenti (celle di circa 25 km)
         class Cell {
             var n = 0
             var sLat = 0.0
@@ -119,9 +117,32 @@ object Analyzer {
             val c = cells.getOrPut(k) { Cell() }
             c.n++; c.sLat += p.lat; c.sLon += p.lon; c.days.add(day[i])
         }
-        val bases = cells.values.filter { it.days.size >= BASE_DAYS }.map { doubleArrayOf(it.sLat / it.n, it.sLon / it.n) }
+        val candidates = cells.values.sortedByDescending { it.days.size }.take(12).map {
+            val la = it.sLat / it.n
+            val lo = it.sLon / it.n
+            Place(la, lo, it.days.size, world?.find(la, lo))
+        }
+
+        // Case: quelle scelte dall'utente, altrimenti automatiche
+        val bases: List<DoubleArray> = if (homes.isNotEmpty()) {
+            homes.map { doubleArrayOf(it.lat, it.lon) }
+        } else {
+            cells.values.filter { it.days.size >= BASE_DAYS }.map { doubleArrayOf(it.sLat / it.n, it.sLon / it.n) }
+        }
         fun baseDist(lat: Double, lon: Double): Double =
             if (bases.isEmpty()) Double.MAX_VALUE else bases.minOf { dist(lat, lon, it[0], it[1]) }
+
+        // Paese di casa: quello della residenza, altrimenti quello con più giorni
+        val resHome = homes.firstOrNull { it.type == 0 } ?: homes.firstOrNull()
+        val home: String? = resHome?.let { world?.find(it.lat, it.lon)?.a3 } ?: kotlin.run {
+            val daysByCountry = HashMap<String, HashSet<Long>>()
+            for (i in 0 until n) {
+                val c = ctry[i] ?: continue
+                daysByCountry.getOrPut(c.a3) { HashSet() }.add(day[i])
+            }
+            daysByCountry.maxByOrNull { it.value.size }?.key
+        }
+        val homeC = home?.let { world?.byA3?.get(it) }
 
         // Giorni fuori casa
         val away = java.util.TreeSet<Long>()
@@ -135,20 +156,22 @@ object Analyzer {
         // Spostamenti (tratti) e voli
         fun flying(t0: Long, t1: Long) = flights.any { it.t0 < t1 && it.t1 > t0 }
         val legs = ArrayList<Leg>()
-        var kept = pts[0]
-        var prev = pts[0]
-        for (i in 1 until n) {
-            val p = pts[i]
-            if (dist(kept.lat, kept.lon, p.lat, p.lon) >= 3.0) {
-                val dd = dist(prev.lat, prev.lon, p.lat, p.lon)
-                val hours = (p.t - prev.t) / 3.6e6
-                val speed = if (hours > 0) dd / hours else Double.MAX_VALUE
-                if (speed > 1100 && dd > 50) continue // dato sbagliato (salto impossibile)
-                val flight = dd >= 100 && (flying(prev.t, p.t) || (dd >= 150 && speed >= 220))
-                legs.add(Leg(prev, p, dd, flight))
-                kept = p
+        if (n > 0) {
+            var kept = pts[0]
+            var prev = pts[0]
+            for (i in 1 until n) {
+                val p = pts[i]
+                if (dist(kept.lat, kept.lon, p.lat, p.lon) >= 3.0) {
+                    val dd = dist(prev.lat, prev.lon, p.lat, p.lon)
+                    val hours = (p.t - prev.t) / 3.6e6
+                    val speed = if (hours > 0) dd / hours else Double.MAX_VALUE
+                    if (speed > 1100 && dd > 50) continue // dato sbagliato (salto impossibile)
+                    val flight = dd >= 100 && (flying(prev.t, p.t) || (dd >= 150 && speed >= 220))
+                    legs.add(Leg(prev, p, dd, flight))
+                    kept = p
+                }
+                prev = p
             }
-            prev = p
         }
 
         // Viaggi = giorni fuori casa consecutivi (buchi fino a 1 giorno)
@@ -170,11 +193,12 @@ object Analyzer {
         var idx = 0
         for (g in groups) {
             while (idx < n && day[idx] < g[0]) idx++
+            if (idx >= n) break
             var j = idx
             val counts = HashMap<String, Int>()
             var best = -1.0
-            var fLat = pts[idx.coerceAtMost(n - 1)].lat
-            var fLon = pts[idx.coerceAtMost(n - 1)].lon
+            var fLat = pts[idx].lat
+            var fLon = pts[idx].lon
             while (j < n && day[j] <= g[1]) {
                 val c = ctry[j]
                 if (c != null && c.a3 != home) counts[c.a3] = (counts[c.a3] ?: 0) + 1
@@ -191,10 +215,8 @@ object Analyzer {
             val nFlights = tripLegs.count { it.flight }
             val foreign = counts.entries.sortedByDescending { it.value }.mapNotNull { world?.byA3?.get(it.key) }
             val trip = if (foreign.isNotEmpty()) {
-                val top = foreign.first()
-                // Il punto "focus" va nel paese principale
                 Trip(
-                    LocalDate.ofEpochDay(g[0]), LocalDate.ofEpochDay(g[1]), t0, t1, top.iso2,
+                    LocalDate.ofEpochDay(g[0]), LocalDate.ofEpochDay(g[1]), t0, t1, foreign.first().iso2,
                     foreign.take(3).joinToString(" · ") { it.name }, false, km, nFlights, fLat, fLon
                 )
             } else {
@@ -208,26 +230,40 @@ object Analyzer {
         }
         trips.sortByDescending { it.t0 }
 
-        // Periodi: tutti gli anni + uno per anno
-        val yearArr = IntArray(n) { LocalDate.ofEpochDay(day[it]).year }
-        val years = yearArr.toSet().sortedDescending()
-        fun period(y: Int?): Period {
-            val countries = HashSet<String>()
-            for (i in 0 until n) if (y == null || yearArr[i] == y) ctry[i]?.let { countries.add(it.a3) }
-            val yl = if (y == null) legs else legs.filter { Instant.ofEpochMilli(it.b.t).atZone(zone).year == y }
-            val ytrips = if (y == null) trips else trips.filter { it.start.year == y }
-            val area = countries.sumOf { world?.byA3?.get(it)?.area ?: 0.0 }
-            val pct = if (world != null && world.totalArea > 0) area / world.totalArea * 100 else 0.0
-            val sub = if (y == null) pts else pts.filterIndexed { i, _ -> yearArr[i] == y }
-            val tr = track(sub, flights)
-            return Period(
-                y, countries, ytrips, yl.sumOf { it.km }, yl.count { it.flight }, pct,
-                Drawing(tr.first, tr.second, buildDots(sub.filter { it.src != Src.TIMELINE })), tr.second.size / 3
-            )
+        val months = HashMap<Int, MutableSet<Int>>()
+        for (v in ym.distinct()) months.getOrPut(v / 100) { HashSet() }.add(v % 100)
+        val years = months.keys.sortedDescending()
+        return Analysis(
+            years, months.mapValues { it.value.sorted() }, legs, pts, flights, trips, candidates, home,
+            ym, day, ctry, world
+        )
+    }
+
+    /** Statistiche e disegno per tutto, un anno o un mese. */
+    fun period(a: Analysis, year: Int?, month: Int?): Period {
+        val zone = ZoneId.systemDefault()
+        fun match(v: Int) = (year == null || v / 100 == year) && (month == null || v % 100 == month)
+        fun matchDate(d: LocalDate) = match(d.year * 100 + d.monthValue)
+        val idx = a.pts.indices.filter { match(a.ym[it]) }
+        val sub = idx.map { a.pts[it] }
+        val daysBy = HashMap<String, HashSet<Long>>()
+        for (i in idx) {
+            val c = a.ctry[i] ?: continue
+            daysBy.getOrPut(c.a3) { HashSet() }.add(a.day[i])
         }
-        val all = period(null)
-        val byYear = years.associateWith { period(it) }
-        return Analysis(years, all, byYear, legs, pts, flights, homeC?.iso2 ?: "", homeC?.name ?: "")
+        val countryDays = daysBy.entries.mapNotNull { e -> a.world?.byA3?.get(e.key)?.let { it to e.value.size } }
+            .sortedByDescending { it.second }
+        val countries = daysBy.keys.toSet()
+        val legs = if (year == null) a.legs else a.legs.filter { matchDate(Instant.ofEpochMilli(it.b.t).atZone(zone).toLocalDate()) }
+        val trips = if (year == null) a.trips else a.trips.filter { matchDate(it.start) || matchDate(it.end) }
+        val w = a.world
+        val area = countries.sumOf { w?.byA3?.get(it)?.area ?: 0.0 }
+        val pct = if (w != null && w.totalArea > 0) area / w.totalArea * 100 else 0.0
+        val tr = track(sub, a.flights)
+        return Period(
+            year, month, countries, countryDays, trips, legs.sumOf { it.km }, legs.count { it.flight }, pct,
+            Drawing(tr.first, tr.second, buildDots(sub.filter { it.src != Src.TIMELINE })), tr.second.size / 3
+        )
     }
 
     /** Disegno di un singolo viaggio: traccia tra le tappe + percorso dettagliato sbiadito. */

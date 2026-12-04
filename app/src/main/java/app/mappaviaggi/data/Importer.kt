@@ -40,7 +40,12 @@ object Importer {
         val head = ByteArray(4)
         val n = cr.openInputStream(uri)?.use { it.read(head) } ?: -1
         val isZip = n >= 2 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
-        if (isZip) {
+        val isCsv = n >= 4 && (String(head, 0, 4, Charsets.ISO_8859_1) == "medi" ||
+            (head[0] == 0xEF.toByte() && head[1] == 0xBB.toByte() && head[2] == 0xBF.toByte() && head[3] == 'm'.code.toByte()))
+        if (isCsv) {
+            progress("Leggo il CSV…")
+            cr.openInputStream(uri)?.use { importGptkCsv(it, c) }
+        } else if (isZip) {
             importZip(ctx, uri, c, progress)
         } else {
             progress("Leggo il file…")
@@ -286,6 +291,48 @@ object Importer {
                 null
             }
         }
+    }
+
+    // ---------- CSV di Google Photos Toolkit (metadata.csv) ----------
+
+    /** Colonne usate: takenAt (ISO), latitude, longitude. */
+    fun importGptkCsv(input: InputStream, c: Collector) {
+        val br = input.bufferedReader(Charsets.UTF_8)
+        val header = splitCsv(br.readLine()?.removePrefix("\uFEFF") ?: return)
+        val iT = header.indexOf("takenAt")
+        val iLa = header.indexOf("latitude")
+        val iLo = header.indexOf("longitude")
+        if (iT < 0 || iLa < 0 || iLo < 0) return
+        while (true) {
+            val line = br.readLine() ?: break
+            val f = splitCsv(line)
+            if (f.size <= maxOf(iT, iLa, iLo)) continue
+            val t = time(f[iT]) ?: continue
+            var la = f[iLa].toDoubleOrNull() ?: continue
+            var lo = f[iLo].toDoubleOrNull() ?: continue
+            if (kotlin.math.abs(la) > 360) la /= 1e7
+            if (kotlin.math.abs(lo) > 360) lo /= 1e7
+            c.pt(t, la, lo, Src.PHOTO)
+        }
+    }
+
+    private fun splitCsv(line: String): List<String> {
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        var q = false
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
+            when {
+                q && ch == '"' && i + 1 < line.length && line[i + 1] == '"' -> { sb.append('"'); i++ }
+                ch == '"' -> q = !q
+                ch == ',' && !q -> { out.add(sb.toString()); sb.setLength(0) }
+                else -> sb.append(ch)
+            }
+            i++
+        }
+        out.add(sb.toString())
+        return out
     }
 
     // ---------- GALLERIA DEL TELEFONO ----------

@@ -294,7 +294,7 @@ fun Home(vm: MainVM = viewModel()) {
                 ) { showImport = false; startDrive() }
                 ImportRow(
                     "📦", "File o zip dal telefono",
-                    "Export della Cronologia, Spostamenti o zip di Takeout già scaricati."
+                    "Export della Cronologia, Spostamenti, zip di Takeout o metadata.csv di Google Photos Toolkit."
                 ) { showImport = false; pickFiles.launch(arrayOf("*/*")) }
                 ImportRow(
                     "📱", "Foto sul telefono",

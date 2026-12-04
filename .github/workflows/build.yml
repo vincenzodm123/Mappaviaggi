@@ -1,0 +1,47 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Scarica i confini dei paesi (Natural Earth, pubblico dominio)
+        run: |
+          mkdir -p app/src/main/assets
+          base=https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson
+          curl -fsSL "$base/ne_110m_admin_0_countries.geojson" -o app/src/main/assets/ne_110m.geojson
+          curl -fsSL "$base/ne_50m_admin_0_countries.geojson" -o app/src/main/assets/ne_50m.geojson
+
+      - name: Compila
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --stacktrace
+
+      - run: cp app/build/outputs/apk/release/app-release.apk MappaViaggi.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MappaViaggi
+          path: MappaViaggi.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: MappaViaggi build ${{ github.run_number }}
+          files: MappaViaggi.apk
